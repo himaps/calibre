@@ -31,6 +31,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     container:
       image: ubuntu:20.04
+    # 容器任务默认用 sh（dash），不支持 set -o pipefail，这里统一切到 bash
+    defaults:
+      run:
+        shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
