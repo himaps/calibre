@@ -71,9 +71,9 @@ if [ "$1" = "configure" ]; then
         "$CALIBRE_HOME/calibre_postinstall" || true
     fi
 
-    # 官方脚本会把 /usr/bin/calibre 等覆盖成软链接，这里恢复为包装脚本（强制 xcb）
+    # 源码构建布局：入口在 /opt/calibre/bin/ 下，恢复为强制 xcb 的包装脚本
     for name in $GUI_PROGRAMS; do
-        if [ -x "$CALIBRE_HOME/$name" ]; then
+        if [ -x "$CALIBRE_HOME/bin/$name" ]; then
             install_wrapper "$name"
         fi
     done

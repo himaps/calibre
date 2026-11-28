@@ -12,4 +12,4 @@ fi
 # 让 Qt 插件优先加载随包内置的私有运行库（libxcb-cursor 等）
 export LD_LIBRARY_PATH="/opt/calibre/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-exec /opt/calibre/@NAME@ "$@"
+exec /opt/calibre/bin/@NAME@ "$@"

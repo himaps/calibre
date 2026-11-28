@@ -63,7 +63,7 @@ jobs:
         run: |
           set -uo pipefail
           CORE_DEPS=(
-            build-essential pkg-config file wget ca-certificates xz-utils
+            build-essential pkg-config file wget ca-certificates xz-utils xdg-utils
             qt5-qmake qtchooser qtbase5-dev qtbase5-private-dev libqt5svg5-dev
             qtwebengine5-dev libegl1-mesa-dev libmtdev-dev libudev-dev
             libicu-dev libsqlite3-dev libhunspell-dev libhyphen-dev libchm-dev
@@ -230,6 +230,52 @@ jobs:
           [ -n "$so" ] && ldd "$so" | head -20
           echo "::endgroup::"
 
+      - name: 私有化打包（bundle runtime → /tmp/bundle）
+        if: success()
+        run: |
+          set -euo pipefail
+          bash scripts/bundle-runtime.sh --prefix /opt/calibre --out /tmp/bundle --baseline 2.31
+          echo "::group::bundle 概览"
+          du -sh /tmp/bundle/opt/calibre
+          ls -la /tmp/bundle/opt/calibre
+          echo "顶层 .so 数量: $(find /tmp/bundle/opt/calibre/lib -maxdepth 1 -name '*.so*' | wc -l)"
+          echo "bin 入口: $(ls /tmp/bundle/opt/calibre/bin | tr '\n' ' ')"
+          echo "::endgroup::"
+
+      - name: 干净环境冒烟 bundle（不依赖系统 python/Qt）
+        if: success()
+        run: |
+          set -euo pipefail
+          B=/tmp/bundle/opt/calibre
+          # env -i 清空环境，仅靠 bundle 自带运行时；CALIBRE_* 路径显式指向 bundle 内位置
+          env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+            LD_LIBRARY_PATH="$B/lib" \
+            PYTHONPATH="$B/lib/python3/dist-packages" \
+            QT_PLUGIN_PATH="$B/lib/qt5/plugins" \
+            QT_QPA_PLATFORM=offscreen \
+            CALIBRE_PYTHON_PATH="$B/lib/calibre" \
+            CALIBRE_RESOURCES_PATH="$B/share/calibre" \
+            CALIBRE_EXTENSIONS_PATH="$B/lib/calibre/calibre/plugins" \
+            CALIBRE_EXECUTABLES_PATH="$B/bin" \
+            "$B/bin/python3.9" "$B/libexec/calibre" --version 2>&1 | tee /tmp/smoke.txt
+          grep -q "5.44" /tmp/smoke.txt || { echo "::error::bundle 冒烟失败"; cat /tmp/smoke.txt; exit 1; }
+          echo "bundle 冒烟通过"
+
+      - name: 生成 deb
+        if: success()
+        run: |
+          set -euo pipefail
+          bash build-deb.sh --root /tmp/bundle --version 5.44.0 --arch arm64 --out dist
+          ls -lh dist/
+
+      - name: 上传 deb 产物
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibre-deb-${{ inputs.version }}-${{ inputs.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
       - name: 上传日志与 staging 清单
         if: always()
         uses: actions/upload-artifact@v4
@@ -242,3 +288,45 @@ jobs:
             src/dirs.txt
             src/filecount.txt
           if-no-files-found: ignore
+
+  verify:
+    name: 验证 deb（五道门禁）
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:bullseye
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 apt 源并安装验证所需库（模拟目标机桌面环境）
+        run: |
+          set -euo pipefail
+          printf 'Acquire::Check-Valid-Until "false";\nAcquire::http::Timeout "30";\nAcquire::Retries "3";\n' \
+            > /etc/apt/apt.conf.d/99bullseye.conf
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian bullseye-updates main
+          deb http://archive.debian.org/debian-security bullseye-security main
+          EOF
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends file binutils xdg-utils \
+            libgl1 libegl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3 \
+            libxcb1 libx11-6 libxi6 libxrender1 libxrandr2 libxcursor1 libxfixes3 libxinerama1
+
+      - name: 下载 deb 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: calibre-deb-${{ inputs.version }}-${{ inputs.arch }}
+          path: /tmp/deb
+
+      - name: 运行 verify-deb.sh
+        run: |
+          set -euo pipefail
+          ls -lh /tmp/deb/
+          bash scripts/verify-deb.sh /tmp/deb/calibre_5.44.0_arm64.deb

@@ -33,6 +33,7 @@ GUI_PROGRAMS="calibre ebook-viewer ebook-edit lrfviewer"
 CLI_PROGRAMS="calibre-debug calibre-customize calibre-smtp calibre-complete ebook-convert ebook-meta ebook-polish litconvert lrf2lrs lrs2lrf pdfmanipulate calibre-server"
 
 TXZ_PATH=""
+ROOT=""
 LIBS_DIR=""
 VERSION=""
 ARCH=""
@@ -79,6 +80,7 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --txz) TXZ_PATH="${2:-}"; shift 2 ;;
+            --root) ROOT="${2:-}"; shift 2 ;;
             --libs-dir) LIBS_DIR="${2:-}"; shift 2 ;;
             --version) VERSION="${2:-}"; shift 2 ;;
             --arch) ARCH="${2:-}"; shift 2 ;;
@@ -88,11 +90,12 @@ parse_args() {
             *) die "未知参数：$1" ;;
         esac
     done
-    if [ -z "$TXZ_PATH" ]; then
+    if [ -z "$TXZ_PATH" ] && [ -z "$ROOT" ]; then
         usage
-        die "必须用 --txz 指定官方 tar.xz 文件"
+        die "必须用 --txz 指定官方 tar.xz，或用 --root 指定已构建好的目录树"
     fi
-    [ -f "$TXZ_PATH" ] || die "文件不存在：$TXZ_PATH"
+    [ -z "$TXZ_PATH" ] || [ -f "$TXZ_PATH" ] || die "文件不存在：$TXZ_PATH"
+    [ -z "$ROOT" ] || [ -d "$ROOT" ] || die "目录不存在：$ROOT"
     command -v dpkg-deb >/dev/null 2>&1 || die "未找到 dpkg-deb，请在 Debian/Ubuntu 环境执行"
     command -v tar >/dev/null 2>&1 || die "未找到 tar"
 }
@@ -113,18 +116,20 @@ normalize_arch() {
 ## 返回：无（写入 VERSION / ARCH）
 resolve_version_arch() {
     local base arch_raw
-    base="$(basename "$TXZ_PATH")"
-    if [ -z "$VERSION" ]; then
-        VERSION="$(printf '%s' "$base" | sed -n 's/^calibre-\([0-9][0-9.]*\)-.*\.txz$/\1/p')"
-    fi
-    if [ -z "$ARCH" ]; then
-        arch_raw="$(printf '%s' "$base" | sed -n 's/^calibre-[0-9][0-9.]*-\(.*\)\.txz$/\1/p')"
-        if [ -n "$arch_raw" ]; then
-            ARCH="$(normalize_arch "$arch_raw")"
+    if [ -n "$TXZ_PATH" ]; then
+        base="$(basename "$TXZ_PATH")"
+        if [ -z "$VERSION" ]; then
+            VERSION="$(printf '%s' "$base" | sed -n 's/^calibre-\([0-9][0-9.]*\)-.*\.txz$/\1/p')"
+        fi
+        if [ -z "$ARCH" ]; then
+            arch_raw="$(printf '%s' "$base" | sed -n 's/^calibre-[0-9][0-9.]*-\(.*\)\.txz$/\1/p')"
+            if [ -n "$arch_raw" ]; then
+                ARCH="$(normalize_arch "$arch_raw")"
+            fi
         fi
     fi
-    [ -n "$VERSION" ] || die "无法从文件名推断版本，请用 --version 指定"
-    [ -n "$ARCH" ] || die "无法从文件名推断架构，请用 --arch 指定"
+    [ -n "$VERSION" ] || die "无法推断版本（--root 模式请用 --version 指定）"
+    [ -n "$ARCH" ] || die "无法推断架构（--root 模式请用 --arch 指定）"
     log "版本=$VERSION 架构=$ARCH 输出目录=$OUT_DIR"
 }
 
@@ -134,13 +139,19 @@ resolve_version_arch() {
 stage_root() {
     WORK_DIR="$(mktemp -d)"
     DEB_ROOT="$WORK_DIR/deb-root"
-    mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/opt/calibre"
-    log "解压 $(basename "$TXZ_PATH")"
-    tar -xf "$TXZ_PATH" -C "$DEB_ROOT/opt/calibre"
-    if [ ! -x "$DEB_ROOT/opt/calibre/calibre" ]; then
-        die "解压结果异常：未找到可执行文件 /opt/calibre/calibre"
+    mkdir -p "$DEB_ROOT/DEBIAN"
+    if [ -n "$ROOT" ]; then
+        log "使用已构建目录树：$ROOT"
+        cp -a "$ROOT"/. "$DEB_ROOT/"
+    else
+        mkdir -p "$DEB_ROOT/opt/calibre"
+        log "解压 $(basename "$TXZ_PATH")"
+        tar -xf "$TXZ_PATH" -C "$DEB_ROOT/opt/calibre"
     fi
-    chmod 0755 "$DEB_ROOT/opt/calibre"
+    if [ ! -x "$DEB_ROOT/opt/calibre/bin/calibre" ] && [ ! -x "$DEB_ROOT/opt/calibre/calibre" ]; then
+        die "目录树异常：未找到 /opt/calibre/calibre 或 /opt/calibre/bin/calibre"
+    fi
+    chmod 0755 "$DEB_ROOT/opt/calibre" 2>/dev/null || true
 }
 
 ## install_private_libs：把私有运行库放进 calibre 自带的私有库目录
@@ -199,25 +210,28 @@ install_maintainer_scripts() {
 ## 参数：无
 ## 返回：无
 write_bin_entries() {
-    local name bin_dir="$DEB_ROOT/usr/bin"
+    local name f bin_dir="$DEB_ROOT/usr/bin"
     mkdir -p "$bin_dir" "$DEB_ROOT/$(dirname "$WRAPPER_REL")"
     install -m 0644 "$SCRIPT_DIR/debian/wrapper.sh.in" "$DEB_ROOT/$WRAPPER_REL"
 
-    # 图形程序：包装脚本（默认 QT_QPA_PLATFORM=xcb），由 dpkg 记录
-    for name in $GUI_PROGRAMS; do
-        if [ -x "$DEB_ROOT/opt/calibre/$name" ]; then
-            sed "s|@NAME@|$name|g" "$DEB_ROOT/$WRAPPER_REL" > "$bin_dir/$name"
-            chmod 0755 "$bin_dir/$name"
-        else
-            warn "/opt/calibre/$name 不存在，跳过 /usr/bin/$name"
-        fi
-    done
-
-    # 命令行工具：软链接
-    for name in $CLI_PROGRAMS; do
-        if [ -x "$DEB_ROOT/opt/calibre/$name" ]; then
-            ln -sfn "/opt/calibre/$name" "$bin_dir/$name"
-        fi
+    # 源码构建布局：入口都在 /opt/calibre/bin/ 下（已是设置好环境的 wrapper）。
+    # 遍历 bin/ 自动生成 /usr/bin 入口：图形程序用包装脚本（强制 xcb），其余软链接。
+    [ -d "$DEB_ROOT/opt/calibre/bin" ] || { warn "/opt/calibre/bin 不存在，跳过 /usr/bin 入口"; return 0; }
+    for f in "$DEB_ROOT/opt/calibre/bin"/*; do
+        [ -e "$f" ] || continue
+        name="$(basename "$f")"
+        case "$name" in
+            python3|python3.9|python3-config|calibre-uninstall|*.*) continue ;;
+        esac
+        case " $GUI_PROGRAMS " in
+            *" $name "*)
+                sed "s|@NAME@|$name|g" "$DEB_ROOT/$WRAPPER_REL" > "$bin_dir/$name"
+                chmod 0755 "$bin_dir/$name"
+                ;;
+            *)
+                ln -sfn "/opt/calibre/bin/$name" "$bin_dir/$name"
+                ;;
+        esac
     done
 }
 
@@ -247,8 +261,9 @@ self_check() {
     local listing lib_count
     listing="$(dpkg-deb -c "$OUT_DEB")"
     case "$listing" in
+        *"./opt/calibre/bin/calibre"*) ;;
         *"./opt/calibre/calibre"*) ;;
-        *) die "自检失败：包内缺少 /opt/calibre/calibre（疑似解压或拷贝不完整）" ;;
+        *) die "自检失败：包内缺少 /opt/calibre/bin/calibre（疑似构建不完整）" ;;
     esac
     case "$listing" in
         *"./usr/share/calibre-deb/wrapper.sh.in"*) ;;

@@ -16,6 +16,10 @@ set -euo pipefail
 DEB="${1:-}"
 TMP=""
 
+# 与 bundle-runtime.sh 一致的黑名单：这些库由目标机系统/桌面/显卡驱动提供，
+# 不随包内置。ldd 报 “not found” 时若命中黑名单则视为正常（由目标机提供）。
+BLACKLIST_RE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libutil\.so|libnsl\.so|libanl\.so|libBrokenLocale\.so|libthread_db\.so|ld-linux.*|libGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libGLESv[0-9]\.so|libgbm\.so|libdrm\.so|libglapi\.so|libvulkan\.so|libX11\.so|libX11-xcb\.so|libxcb\.so|libXext\.so|libXrender\.so|libXi\.so|libXrandr\.so|libXcursor\.so|libXfixes\.so|libXinerama\.so|libXcomposite\.so|libXdamage\.so|libXss\.so|libXtst\.so|libXau\.so|libXdmcp\.so|libSM\.so|libICE\.so|libwayland.*|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libpixman\.so|libpng[0-9]*\.so|libjpeg\.so|libtiff\.so|libwebp.*\.so|libxml2\.so|libexpat\.so|libffi\.so|libglib-2\.0\.so|libgobject-2\.0\.so|libgio-2\.0\.so|libgmodule-2\.0\.so|libgthread-2\.0\.so|libpcre2?-8\.so|libgtk.*|libgdk.*|libpango.*|libcairo.*|libatk.*|libgdk_pixbuf.*|libz\.so|libbz2\.so|liblzma\.so|libzstd\.so|liblz4\.so|libdbus-1\.so|libsystemd\.so|libudev\.so|libpam.*|libselinux\.so|libbrotli.*|libnspr4\.so|libnss3\.so|libnssutil3\.so|libsmime3\.so|libplc4\.so|libplds4\.so|libexslt\.so|libgssapi_krb5\.so|libkrb5.*\.so|libk5crypto\.so|libcom_err\.so|libkeyutils\.so)'
+
 ## log：输出绿色进度日志
 log() {
     printf '\033[1;32m[verify]\033[0m %s\n' "$*"
@@ -67,26 +71,28 @@ assert_depends() {
 ## 参数：无
 ## 返回：无，缺失时退出
 assert_private_libs() {
-    local plugin missing bad="" lib
+    local plugin missing lib bad=""
     dpkg-deb -x "$DEB" "$TMP/root"
-    plugin="$(find "$TMP/root/opt/calibre/lib" -name 'libqxcb.so' -print -quit)"
+    plugin="$(find "$TMP/root/opt/calibre" -name 'libqxcb.so' -print -quit)"
     [ -n "$plugin" ] || die "包内未找到 Qt xcb 平台插件 libqxcb.so"
 
     missing="$(LD_LIBRARY_PATH="$TMP/root/opt/calibre/lib" ldd "$plugin" 2>/dev/null |
         awk '/not found/{print $1}' | sort -u || true)"
     while IFS= read -r lib; do
-        if [ -z "$lib" ]; then
+        [ -z "$lib" ] && continue
+        # 黑名单库由目标机系统/桌面提供，未解析属预期；其余必须随包内置。
+        if [[ "$lib" =~ $BLACKLIST_RE ]]; then
             continue
         fi
-        case "$lib" in
-            libxcb-*|libxkbcommon*) bad="$bad $lib" ;;
-        esac
+        bad="$bad $lib"
     done <<< "$missing"
 
     if [ -n "$bad" ]; then
-        die "xcb 插件缺少随包内置的私有库：$bad"
+        printf '[verify] xcb 插件存在未解析且未内置的依赖：%s\n' "$bad" >&2
+        LD_LIBRARY_PATH="$TMP/root/opt/calibre/lib" ldd "$plugin" >&2 || true
+        die "私有库闭包不完整（见上）"
     fi
-    log "私有库闭包检查通过（xcb 系库均已内置）"
+    log "私有库闭包检查通过（libqxcb 非系统依赖全部可解析）"
 }
 
 ## assert_no_upgrade：安装前后 dpkg 快照比对，断言零升级
@@ -115,7 +121,8 @@ assert_no_upgrade() {
 assert_runs() {
     local expected out
     expected="$(dpkg-deb -f "$DEB" Version)"
-    out="$(/opt/calibre/calibre --version 2>&1 || true)"
+    # 容器无显示，用 offscreen 平台；calibre --version 不初始化 GUI 但保险起见
+    out="$(QT_QPA_PLATFORM=offscreen /opt/calibre/bin/calibre --version 2>&1 || true)"
     case "$out" in
         *"$expected"*) ;;
         *)
@@ -123,7 +130,7 @@ assert_runs() {
             die "calibre --version 未输出预期版本 $expected"
             ;;
     esac
-    log "运行检查通过：$(printf '%s' "$out" | head -1)"
+    log "运行检查通过：$(printf '%s\n' "$out" | awk 'NR==1')"
 }
 
 ## main：自检主流程
@@ -135,8 +142,9 @@ main() {
     fi
     TMP="$(mktemp -d)"
 
-    assert_in_deb "./opt/calibre/calibre"
-    assert_in_deb "./opt/calibre/calibre_postinstall"
+    assert_in_deb "./opt/calibre/bin/calibre"
+    assert_in_deb "./opt/calibre/bin/python3.9"
+    assert_in_deb "./opt/calibre/lib/qt5/plugins/platforms/libqxcb.so"
     assert_in_deb "./usr/share/calibre-deb/wrapper.sh.in"
     assert_in_deb "./usr/bin/calibre"
     log "包内容断言通过"
