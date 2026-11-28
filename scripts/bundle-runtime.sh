@@ -19,7 +19,8 @@
 #       LD_LIBRARY_PATH 对动态链接无效，必须由 shell 提前设置）。
 #
 # 产物：$OUT/opt/calibre/...（可直接作为 deb 的 /opt/calibre 内容）
-#       以及（若构建机装了 xdg-utils 并完成桌面集成）$OUT/usr/share/...
+#       以及 $OUT/usr/share/{applications,icons}（自定义图标与桌面入口，
+#       由 debian/icons/calibre.png 确定性生成，不依赖构建机的 xdg 工具）
 #
 # 用法：
 #   bash scripts/bundle-runtime.sh --prefix /opt/calibre --out /tmp/bundle
@@ -31,16 +32,21 @@
 # =============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PREFIX="/opt/calibre"
 OUT=""
 BASELINE="2.31"
 WORK_DIR=""
 
 # 黑名单：这些库不打包，由目标机系统/桌面环境/显卡驱动提供。
-# 注意与 collect-private-libs.sh 的差异：这里主动打包 libstdc++/libgcc_s
-# （它们不是 glibc 族，捆绑可避免目标机 libstdc++ 版本偏低导致的 ABI 缺口），
-# 其余与显示栈/系统基础库保持一致。
-BLACKLIST_RE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libutil\.so|libnsl\.so|libanl\.so|libBrokenLocale\.so|libthread_db\.so|ld-linux.*|libGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libGLESv[0-9]\.so|libgbm\.so|libdrm\.so|libglapi\.so|libvulkan\.so|libX11\.so|libX11-xcb\.so|libxcb\.so|libXext\.so|libXrender\.so|libXi\.so|libXrandr\.so|libXcursor\.so|libXfixes\.so|libXinerama\.so|libXcomposite\.so|libXdamage\.so|libXss\.so|libXtst\.so|libXau\.so|libXdmcp\.so|libSM\.so|libICE\.so|libwayland.*|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libpixman\.so|libpng[0-9]*\.so|libjpeg\.so|libtiff\.so|libwebp.*\.so|libxml2\.so|libexpat\.so|libffi\.so|libglib-2\.0\.so|libgobject-2\.0\.so|libgio-2\.0\.so|libgmodule-2\.0\.so|libgthread-2\.0\.so|libpcre2?-8\.so|libgtk.*|libgdk.*|libpango.*|libcairo.*|libatk.*|libgdk_pixbuf.*|libz\.so|libbz2\.so|liblzma\.so|libzstd\.so|liblz4\.so|libdbus-1\.so|libsystemd\.so|libudev\.so|libpam.*|libselinux\.so|libbrotli.*|libnspr4\.so|libnss3\.so|libnssutil3\.so|libsmime3\.so|libplc4\.so|libplds4\.so|libexslt\.so|libgssapi_krb5\.so|libkrb5.*\.so|libk5crypto\.so|libcom_err\.so|libkeyutils\.so)'
+# 与 collect-private-libs.sh 的差异：
+#   1) 主动打包 libstdc++/libgcc_s（避免目标机版本偏低的 ABI 缺口）；
+#   2) 文字/图像栈（harfbuzz / freetype / fontconfig / png / jpeg / webp / expat /
+#      brotli）也打包：它们被 QtGui 直接链接，依赖目标机版本就可能缺库或 ABI 不匹配
+#      （曾出现 libharfbuzz.so.0 not found 导致 QApplication 导入失败）；
+#   3) 仍不打包 libX11 / libxcb 核心与 GPU 驱动库：避免与系统显卡驱动各自加载一份
+#      Xlib 导致全局状态重复（AppImage 常见崩溃源），这些目标桌面必然自带。
+BLACKLIST_RE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libutil\.so|libnsl\.so|libanl\.so|libBrokenLocale\.so|libthread_db\.so|ld-linux.*|libGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libGLESv[0-9]\.so|libgbm\.so|libdrm\.so|libglapi\.so|libvulkan\.so|libX11\.so|libX11-xcb\.so|libxcb\.so|libXext\.so|libXrender\.so|libXi\.so|libXrandr\.so|libXcursor\.so|libXfixes\.so|libXinerama\.so|libXcomposite\.so|libXdamage\.so|libXss\.so|libXtst\.so|libXau\.so|libXdmcp\.so|libSM\.so|libICE\.so|libwayland.*|libpixman\.so|libxml2\.so|libffi\.so|libglib-2\.0\.so|libgobject-2\.0\.so|libgio-2\.0\.so|libgmodule-2\.0\.so|libgthread-2\.0\.so|libpcre2?-8\.so|libgtk.*|libgdk.*|libpango.*|libcairo.*|libatk.*|libgdk_pixbuf.*|libz\.so|libbz2\.so|liblzma\.so|libzstd\.so|liblz4\.so|libdbus-1\.so|libsystemd\.so|libudev\.so|libpam.*|libselinux\.so|libnspr4\.so|libnss3\.so|libnssutil3\.so|libsmime3\.so|libplc4\.so|libplds4\.so|libexslt\.so|libgssapi_krb5\.so|libkrb5.*\.so|libk5crypto\.so|libcom_err\.so|libkeyutils\.so)'
 
 ## log：输出绿色进度日志
 log() { printf '\033[1;32m[bundle]\033[0m %s\n' "$*"; }
@@ -248,30 +254,76 @@ restructure_bins() {
     log "入口重排完成：bin=wrapper，libexec=真实 runscript"
 }
 
-## capture_desktop_integration：抓取构建机上 calibre 生成的桌面文件与图标
-## 参数：无；返回：无（写入 $OUT/usr/share）
-capture_desktop_integration() {
-    local src
-    mkdir -p "$OUT/usr/share/applications" "$OUT/usr/share/icons"
-    local copied=0
-    for src in /usr/share/applications/calibre*.desktop \
-               /usr/share/applications/ebook-*.desktop \
-               /usr/share/applications/lrfviewer*.desktop; do
-        [ -e "$src" ] || continue
-        cp -a "$src" "$OUT/usr/share/applications/"
-        copied=$((copied+1))
-    done
-    # hicolor 图标：拷贝所有 calibre 相关的 png/svg（按尺寸目录保留结构）
-    # 用进程替换 < <(...) 而非管道，避免 while 在子 shell 中导致 copied 计数不回传
-    if [ -d /usr/share/icons/hicolor ]; then
-        while IFS= read -r rel; do
-            [ -n "$rel" ] || continue
-            mkdir -p "$OUT/usr/share/icons/$(dirname "$rel")"
-            cp -a "/usr/share/icons/$rel" "$OUT/usr/share/icons/$rel"
-            copied=$((copied+1))
-        done < <(cd /usr/share/icons && find hicolor -type f \( -iname 'calibre*' -o -iname 'application-pdf*' \) 2>/dev/null)
+## install_icon_and_desktop_entries：注入自定义应用图标与 .desktop 入口
+## 说明：构建容器内 calibre 的桌面集成依赖 xdg-icon-resource，而无系统图标目录时会
+##       直接失败（实测产出 0 个文件），因此这里不依赖上游集成，改为确定性生成：
+##       1) 把 debian/icons/calibre.png 铺到 hicolor 各尺寸目录；
+##       2) 覆盖 /opt/calibre 内自带的 calibre.png（窗口/任务栏图标）；
+##       3) 写出 calibre / ebook-viewer / ebook-edit / lrfviewer 四个桌面入口。
+## 参数：无；返回：无（写入 $OUT/usr/share 与 $B/share/calibre）
+install_icon_and_desktop_entries() {
+    local icon="$SCRIPT_DIR/../debian/icons/calibre.png"
+    local size apps dir replaced=0
+
+    mkdir -p "$OUT/usr/share/applications" "$OUT/usr/share/icons/hicolor"
+    if [ ! -f "$icon" ]; then
+        warn "未找到自定义图标 $icon，保留上游图标"
+    else
+        # hicolor 各尺寸：图标主题按 48/64/128/256/512 查找，统一放同一张 PNG 由桌面缩放
+        for size in 16 24 32 48 64 128 256 512; do
+            dir="$OUT/usr/share/icons/hicolor/${size}x${size}/apps"
+            mkdir -p "$dir"
+            cp -f "$icon" "$dir/calibre.png"
+        done
+        # 覆盖应用内使用的图标（关于对话框/窗口图标等），保证与桌面图标一致
+        while IFS= read -r -d '' f; do
+            cp -f "$icon" "$f"
+            replaced=$((replaced+1))
+        done < <(find "$B/share/calibre" -type f -name 'calibre.png' -print0 2>/dev/null)
+        log "自定义图标已注入：hicolor 8 个尺寸，覆盖应用内 PNG $replaced 个"
     fi
-    log "桌面集成捕获：$copied 个文件"
+
+    # 桌面入口统一使用 Icon=calibre
+    write_desktop_entry "$OUT/usr/share/applications/calibre.desktop" \
+        "calibre" "calibre" "E-book manager" "Manage and convert your e-book collection" \
+        "Office;Viewer;" \
+        "application/epub+zip;application/x-mobipocket-ebook;application/vnd.amazon.ebook;application/pdf;application/x-cbr;application/x-cbz;application/x-ms-reader;"
+    write_desktop_entry "$OUT/usr/share/applications/calibre-ebook-viewer.desktop" \
+        "E-book viewer" "ebook-viewer" "E-book viewer" "View e-books in various formats" \
+        "Office;Viewer;" \
+        "application/epub+zip;application/x-mobipocket-ebook;application/pdf;"
+    write_desktop_entry "$OUT/usr/share/applications/calibre-ebook-edit.desktop" \
+        "E-book editor" "ebook-edit" "E-book editor" "Edit e-book metadata and structure" \
+        "Office;Editor;" \
+        "application/epub+zip;"
+    write_desktop_entry "$OUT/usr/share/applications/calibre-lrfviewer.desktop" \
+        "LRF viewer" "lrfviewer" "LRF viewer" "View LRF e-books" \
+        "Office;Viewer;" \
+        "application/x-sony-bbeb;"
+    log "桌面入口已生成：$(ls "$OUT/usr/share/applications" | tr '\n' ' ')"
+}
+
+## write_desktop_entry：生成单个 .desktop 文件
+## 参数：$1 输出路径；$2 显示名；$3 可执行名；$4 GenericName；$5 注释；$6 Categories；$7 MimeType
+## 返回：无
+write_desktop_entry() {
+    local path="$1" name="$2" exec_name="$3" generic="$4" comment="$5" cats="$6" mimes="$7"
+    cat > "$path" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=$name
+GenericName=$generic
+Comment=$comment
+Exec=$exec_name %f
+Icon=calibre
+Terminal=false
+Categories=$cats
+MimeType=$mimes
+StartupNotify=true
+StartupWMClass=$exec_name
+EOF
+    chmod 0644 "$path"
 }
 
 ## main：主流程；参数：$@；返回：无
@@ -299,8 +351,8 @@ main() {
     verify_no_missing
     check_glibc_baseline
 
-    # 6. 桌面文件（构建机若已生成）
-    capture_desktop_integration
+    # 6. 自定义图标 + 桌面入口（不依赖构建机的 xdg 桌面集成）
+    install_icon_and_desktop_entries
 
     log "打包完成：$B  ($(du -sh "$B" | cut -f1))"
     log "输出根：$OUT"
