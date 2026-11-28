@@ -52,7 +52,7 @@ die() {
 
 ## usage：打印用法
 usage() {
-    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 ## cleanup：退出时清理临时目录
@@ -94,81 +94,51 @@ Acquire::Check-Valid-Until "false";
 Acquire::Retries "3";
 EOF
     log "更新 apt 索引并安装采集工具（仅构建机，目标机不需要）"
-    apt-get update -qq >/dev/null
-    apt-get install -y -qq --no-install-recommends file binutils dpkg-dev >/dev/null
+    timeout 600 apt-get update -qq >/dev/null
+    timeout 600 apt-get install -y -qq --no-install-recommends file binutils dpkg-dev >/dev/null
     log "工具就绪"
 }
 
-## is_elf：判断文件是否为 ELF
-## 参数：$1 文件路径
-## 返回：0=是 ELF，1=否
-is_elf() {
-    case "$(file -b "$1" 2>/dev/null || true)" in
-        *ELF*) return 0 ;;
-    esac
-    return 1
-}
-
-## list_elfs：列出需要检查依赖的 ELF 文件
-##         包含：calibre 顶层可执行程序、lib 下全部共享库/插件，
-##         以及已内置到输出目录的私有库（用于递归补齐它们的依赖）
+## list_elfs：列出 calibre 内需要检查依赖的文件（顶层程序 + lib 下共享库/插件）
 ## 参数：无
-## 返回：逐行输出文件路径
+## 返回：逐行输出文件路径（非 ELF 文件由 ldd 自动跳过，无需预判）
 list_elfs() {
-    {
-        find "$ROOT" -maxdepth 1 -type f -perm -u+x
-        find "$ROOT/lib" -type f \( -name '*.so' -o -name '*.so.*' \)
-        if [ -n "$OUT" ] && [ -d "$OUT" ]; then
-            find "$OUT" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \)
-        fi
-    } | sort -u | while IFS= read -r f; do
-        if is_elf "$f"; then
-            printf '%s\n' "$f"
-        fi
-    done
+    find "$ROOT" -maxdepth 1 -type f -perm -u+x
+    find "$ROOT/lib" -type f \( -name '*.so' -o -name '*.so.*' \)
 }
 
-## scan_missing：扫描 ELF 缺失的 soname（已剔除黑名单）
-## 参数：$1 额外的库搜索路径（可为空）
-## 返回：逐行输出缺失 soname（去重排序）
-scan_missing() {
-    local extra="${1:-}"
-    local f ldd_out soname
-    {
-        while IFS= read -r f; do
-            if [ -n "$extra" ]; then
-                ldd_out="$(LD_LIBRARY_PATH="$extra" ldd "$f" 2>/dev/null || true)"
-            else
-                ldd_out="$(ldd "$f" 2>/dev/null || true)"
-            fi
-            printf '%s\n' "$ldd_out" | awk '/not found/{print $1}'
-        done < <(list_elfs)
-    } | sort -u | while IFS= read -r soname; do
+## scan_raw_missing：并行扫描文件列表里全部“not found”的 soname
+## 参数：$1 文件列表（每行一个路径）
+## 返回：逐行输出缺失 soname（可能重复，调用方负责去重）
+scan_raw_missing() {
+    local file="$1"
+    if [ ! -s "$file" ]; then
+        return 0
+    fi
+    # xargs 并行执行 ldd；单个文件失败（非动态库）不影响整体结果
+    xargs -a "$file" -d '\n' -P "$(nproc)" -n 1 \
+        env LD_LIBRARY_PATH="$OUT" ldd 2>/dev/null |
+        awk '/not found/{print $1}' || true
+    return 0
+}
+
+## split_missing：把原始缺失列表按黑名单分成“需内置”和“系统提供”两份文件
+## 参数：$1 原始缺失文件，$2 需内置输出文件，$3 黑名单输出文件
+## 返回：无
+split_missing() {
+    local raw="$1" keep="$2" skip="$3" soname
+    : > "$keep"
+    : > "$skip"
+    while IFS= read -r soname; do
         if [ -z "$soname" ]; then
             continue
         fi
         if [[ "$soname" =~ $BLACKLIST_RE ]]; then
-            continue
+            printf '%s\n' "$soname" >> "$skip"
+        else
+            printf '%s\n' "$soname" >> "$keep"
         fi
-        printf '%s\n' "$soname"
-    done
-}
-
-## query_blacklisted：列出缺失但被黑名单跳过的 soname（仅用于报告）
-## 参数：无
-## 返回：逐行输出 soname
-query_blacklisted() {
-    local f ldd_out soname
-    {
-        while IFS= read -r f; do
-            ldd_out="$(ldd "$f" 2>/dev/null || true)"
-            printf '%s\n' "$ldd_out" | awk '/not found/{print $1}'
-        done < <(list_elfs)
-    } | sort -u | while IFS= read -r soname; do
-        if [ -n "$soname" ] && [[ "$soname" =~ $BLACKLIST_RE ]]; then
-            printf '%s\n' "$soname"
-        fi
-    done
+    done < <(sort -u "$raw")
 }
 
 ## candidate_packages：按 Debian 包名规律，由 soname 推算可能的软件包名
@@ -186,6 +156,9 @@ candidate_packages() {
 ## 返回：0=成功，1=失败
 fetch_package() {
     local pkg="$1" debfile
+    if ! apt-cache show "$pkg" >/dev/null 2>&1; then
+        return 1
+    fi
     mkdir -p "$WORK_DIR/pkg" "$WORK_DIR/extract/$pkg"
     # 重复轮次可能命中同一个包，先清掉旧 deb 再下载
     rm -f "$WORK_DIR/pkg/${pkg}_"*.deb
@@ -215,7 +188,6 @@ copy_soname() {
         fi
         found="$(find "$WORK_DIR/extract/$pkg" -name "$soname" -print -quit)"
         if [ -z "$found" ]; then
-            warn "包 $pkg 中不含 $soname，尝试下一个候选"
             continue
         fi
         cp -a "$found" "$OUT/"
@@ -259,7 +231,7 @@ check_glibc_baseline() {
 ## 返回：无
 main() {
     parse_args "$@"
-    # 统一成绝对路径，避免 LD_LIBRARY_PATH 在使用子 shell 时按相对路径解析出错
+    # 统一成绝对路径，避免 LD_LIBRARY_PATH 在子进程里按相对路径解析出错
     ROOT="$(CDPATH= cd -- "$ROOT" && pwd)"
     mkdir -p "$OUT"
     OUT="$(CDPATH= cd -- "$OUT" && pwd)"
@@ -267,40 +239,53 @@ main() {
 
     prepare_apt
 
-    log "开始扫描 $ROOT 的缺失运行库"
-    local round=0 progressed missing_count
-    local -a missing=()
-    while [ "$round" -lt "$MAX_ROUNDS" ]; do
+    list_elfs > "$WORK_DIR/elfs"
+    log "开始检查 $(wc -l < "$WORK_DIR/elfs" | tr -d ' ') 个文件的运行库依赖"
+
+    # 第一轮扫 calibre 全部文件；之后每轮只扫上一轮新内置的库，避免重复全量扫描
+    cp "$WORK_DIR/elfs" "$WORK_DIR/pending"
+    local round=0 count soname name
+    while [ "$round" -lt "$MAX_ROUNDS" ] && [ -s "$WORK_DIR/pending" ]; do
         round=$((round + 1))
-        mapfile -t missing < <(scan_missing "$OUT")
-        missing_count="${#missing[@]}"
-        if [ "$missing_count" -eq 0 ]; then
+        log "第 $round 轮：扫描 $(wc -l < "$WORK_DIR/pending" | tr -d ' ') 个文件"
+        scan_raw_missing "$WORK_DIR/pending" > "$WORK_DIR/raw"
+        split_missing "$WORK_DIR/raw" "$WORK_DIR/missing" "$WORK_DIR/blacklisted.new"
+        cat "$WORK_DIR/blacklisted.new" >> "$WORK_DIR/blacklisted"
+
+        count="$(wc -l < "$WORK_DIR/missing" | tr -d ' ')"
+        if [ "$count" -eq 0 ]; then
+            log "依赖已收敛"
             break
         fi
-        log "第 $round 轮：待补齐 ${missing_count} 个库：${missing[*]}"
-        progressed=0
-        local soname
-        for soname in "${missing[@]}"; do
-            if copy_soname "$soname"; then
-                progressed=1
-            fi
-        done
-        if [ "$progressed" -eq 0 ]; then
-            warn "本轮没有新增库，停止递归"
-            break
-        fi
+        log "待补齐 $count 个库：$(tr '\n' ' ' < "$WORK_DIR/missing")"
+
+        ls -1 "$OUT" > "$WORK_DIR/before"
+        while IFS= read -r soname; do
+            copy_soname "$soname" || true
+        done < "$WORK_DIR/missing"
+        ls -1 "$OUT" > "$WORK_DIR/after"
+
+        : > "$WORK_DIR/pending"
+        while IFS= read -r name; do
+            printf '%s\n' "$OUT/$name" >> "$WORK_DIR/pending"
+        done < <(comm -13 "$WORK_DIR/before" "$WORK_DIR/after")
     done
 
-    mapfile -t missing < <(scan_missing "$OUT")
-    if [ "${#missing[@]}" -gt 0 ]; then
-        die "仍有无法内置的依赖：${missing[*]}（请检查 apt 源或补充黑名单）"
+    # 最终全量复核：内置库 + calibre 全部文件，必须零缺失
+    log "最终复核全部依赖"
+    { cat "$WORK_DIR/elfs"; find "$OUT" -maxdepth 1 -type f; } | sort -u > "$WORK_DIR/final_list"
+    scan_raw_missing "$WORK_DIR/final_list" > "$WORK_DIR/raw_final"
+    split_missing "$WORK_DIR/raw_final" "$WORK_DIR/missing_final" "$WORK_DIR/blacklisted.new"
+    cat "$WORK_DIR/blacklisted.new" >> "$WORK_DIR/blacklisted"
+    if [ -s "$WORK_DIR/missing_final" ]; then
+        die "仍有无法内置的依赖：$(tr '\n' ' ' < "$WORK_DIR/missing_final")"
     fi
 
     check_glibc_baseline "2.31"
 
     local skipped
-    skipped="$(query_blacklisted | tr '\n' ' ')"
-    if [ -n "$skipped" ]; then
+    skipped="$(sort -u "$WORK_DIR/blacklisted" | tr '\n' ' ')"
+    if [ -n "${skipped// /}" ]; then
         log "以下库由目标机桌面环境/显卡驱动提供，未打包：$skipped"
     fi
     log "采集完成，共内置 $(ls -1 "$OUT" | wc -l) 个文件，输出目录：$OUT"

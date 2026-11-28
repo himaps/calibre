@@ -96,9 +96,11 @@ jobs:
           echo "解压完成，应用本体存在：$(ls -l build/calibre/calibre | awk '{print $5}') 字节"
 
       - name: 采集私有运行库（xcb 系等）
+        timeout-minutes: 15
         run: bash scripts/collect-private-libs.sh --root build/calibre --out build/private-libs
 
       - name: 构建 deb
+        timeout-minutes: 15
         env:
           VERSION: ${{ inputs.version }}
           ARCH: ${{ inputs.arch }}
