@@ -135,7 +135,14 @@ split_missing() {
         if [ -z "$line" ]; then
             continue
         fi
+        # 去掉前导空白：ldd 的依赖行通常以制表符开头
+        line="${line#"${line%%[![:space:]]*}"}"
         tok="${line%%[[:space:]]*}"
+        # calibre 自带的 Qt 可选模块（Pdf/Test/SvgWidgets 等）缺失属正常，不参与打包
+        if [[ "$tok" =~ ^libQt[56] ]]; then
+            printf '%s\n' "$tok" >> "$skip"
+            continue
+        fi
         # 形如 “libfoo.so.1 => not found” 才是可打包的库
         case "$tok" in
             *.so|*.so.*) ;;
@@ -277,7 +284,7 @@ main() {
         cat "$WORK_DIR/version_problems" >> "$WORK_DIR/version_all"
         if [ -s "$WORK_DIR/version_problems" ]; then
             warn "检测到符号版本不兼容（目标机 glibc/libstdc++ 低于该包要求）："
-            sort -u "$WORK_DIR/version_problems" | head -20 >&2
+            sort -u "$WORK_DIR/version_problems" | awk 'NR<=20' >&2
             die "该 calibre 版本无法在 glibc 2.31 基线上运行，请换用更低版本的自包含包"
         fi
 
@@ -311,7 +318,7 @@ main() {
         warn "以下文件存在无法解析的依赖，逐个给出 ldd 证据："
         local f out
         while IFS= read -r f; do
-            out="$(LD_LIBRARY_PATH="$OUT:$ROOT/lib" ldd "$f" 2>&1 | awk '/not found/{print}' | head -5 || true)"
+            out="$(LD_LIBRARY_PATH="$OUT:$ROOT/lib" ldd "$f" 2>&1 | awk '/not found/{print}' | awk 'NR<=5' || true)"
             if [ -n "$out" ]; then
                 printf '%s\n%s\n' "$f" "$out" >&2
             fi
@@ -322,7 +329,7 @@ main() {
     # 符号版本不兼容属于硬错误（glibc / libstdc++ 比目标机新），必须显式报出
     if [ -s "$WORK_DIR/version_all" ]; then
         warn "检测到符号版本不兼容（目标机 glibc/libstdc++ 过低）："
-        sort -u "$WORK_DIR/version_all" | head -20 >&2
+        sort -u "$WORK_DIR/version_all" | awk 'NR<=20' >&2
         die "该 calibre 版本无法在 glibc 2.31 基线上运行，请换用更低版本的自包含包"
     fi
 
