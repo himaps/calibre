@@ -31,7 +31,7 @@ WORK_DIR=""
 
 # 黑名单：这些库要么是 glibc（红线，绝不能打包），要么由目标机桌面环境/
 # 显卡驱动提供（打包会与系统显示栈冲突）。缺失时只提示，不打包。
-BLACKLIST_RE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libutil\.so|libnsl\.so|libanl\.so|libBrokenLocale\.so|libthread_db\.so|ld-linux.*|libstdc\+\+\.so|libgcc_s\.so|libGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libGLESv[0-9]\.so|libgbm\.so|libdrm\.so|libglapi\.so|libvulkan\.so|libX11\.so|libX11-xcb\.so|libxcb\.so|libXext\.so|libXrender\.so|libXi\.so|libXrandr\.so|libXcursor\.so|libXfixes\.so|libXinerama\.so|libXcomposite\.so|libXdamage\.so|libXss\.so|libXtst\.so|libXau\.so|libXdmcp\.so|libSM\.so|libICE\.so|libwayland.*|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libpixman\.so|libpng[0-9]*\.so|libjpeg\.so|libtiff\.so|libwebp.*\.so|libxml2\.so|libexpat\.so|libffi\.so|libglib-2\.0\.so|libgobject-2\.0\.so|libgio-2\.0\.so|libgmodule-2\.0\.so|libgthread-2\.0\.so|libpcre2?-8\.so|libgtk.*|libgdk.*|libpango.*|libcairo.*|libatk.*|libgdk_pixbuf.*|libz\.so|libbz2\.so|liblzma\.so|libzstd\.so|liblz4\.so|libdbus-1\.so|libsystemd\.so|libudev\.so|libpam.*|libselinux\.so)'
+BLACKLIST_RE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libutil\.so|libnsl\.so|libanl\.so|libBrokenLocale\.so|libthread_db\.so|ld-linux.*|libstdc\+\+\.so|libgcc_s\.so|libGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libEGL\.so|libGLESv[0-9]\.so|libgbm\.so|libdrm\.so|libglapi\.so|libvulkan\.so|libX11\.so|libX11-xcb\.so|libxcb\.so|libXext\.so|libXrender\.so|libXi\.so|libXrandr\.so|libXcursor\.so|libXfixes\.so|libXinerama\.so|libXcomposite\.so|libXdamage\.so|libXss\.so|libXtst\.so|libXau\.so|libXdmcp\.so|libSM\.so|libICE\.so|libwayland.*|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libpixman\.so|libpng[0-9]*\.so|libjpeg\.so|libtiff\.so|libwebp.*\.so|libxml2\.so|libexpat\.so|libffi\.so|libglib-2\.0\.so|libgobject-2\.0\.so|libgio-2\.0\.so|libgmodule-2\.0\.so|libgthread-2\.0\.so|libpcre2?-8\.so|libgtk.*|libgdk.*|libpango.*|libcairo.*|libatk.*|libgdk_pixbuf.*|libz\.so|libbz2\.so|liblzma\.so|libzstd\.so|liblz4\.so|libdbus-1\.so|libsystemd\.so|libudev\.so|libpam.*|libselinux\.so|libbrotli.*|libnspr4\.so|libnss3\.so|libnssutil3\.so|libsmime3\.so|libplc4\.so|libplds4\.so|libexslt\.so|libgssapi_krb5\.so|libkrb5.*\.so|libk5crypto\.so|libcom_err\.so|libkeyutils\.so)'
 
 ## log：输出绿色进度日志
 log() {
@@ -107,48 +107,69 @@ list_elfs() {
     find "$ROOT/lib" -type f \( -name '*.so' -o -name '*.so.*' \)
 }
 
-## scan_raw_missing：并行扫描文件列表里全部“not found”的 soname
+## scan_raw_missing：并行扫描文件列表里的依赖问题（原始 ldd 输出行）
 ## 参数：$1 文件列表（每行一个路径）
-## 返回：逐行输出缺失 soname（可能重复，调用方负责去重）
+## 返回：逐行输出含 “not found” 的原始行（供 split_missing 分类）
 scan_raw_missing() {
     local file="$1"
     if [ ! -s "$file" ]; then
         return 0
     fi
+    # 模拟运行期搜索路径：私有库目录 + calibre 自带 lib 目录
     # xargs 并行执行 ldd；单个文件失败（非动态库）不影响整体结果
     xargs -a "$file" -d '\n' -P "$(nproc)" -n 1 \
-        env LD_LIBRARY_PATH="$OUT" ldd 2>/dev/null |
-        awk '/not found/{print $1}' || true
+        env LD_LIBRARY_PATH="$OUT:$ROOT/lib" ldd 2>&1 |
+        awk '/not found/{print}' || true
     return 0
 }
 
-## split_missing：把原始缺失列表按黑名单分成“需内置”和“系统提供”两份文件
-## 参数：$1 原始缺失文件，$2 需内置输出文件，$3 黑名单输出文件
+## split_missing：把依赖问题分成“需内置 / 系统提供 / 版本不兼容”三类
+## 参数：$1 原始行文件，$2 需内置列出文件，$3 黑名单文件，$4 版本不兼容文件
 ## 返回：无
 split_missing() {
-    local raw="$1" keep="$2" skip="$3" soname
+    local raw="$1" keep="$2" skip="$3" ver="$4" line tok
     : > "$keep"
     : > "$skip"
-    while IFS= read -r soname; do
-        if [ -z "$soname" ]; then
+    : > "$ver"
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
             continue
         fi
-        if [[ "$soname" =~ $BLACKLIST_RE ]]; then
-            printf '%s\n' "$soname" >> "$skip"
+        tok="${line%%[[:space:]]*}"
+        # 形如 “libfoo.so.1 => not found” 才是可打包的库
+        case "$tok" in
+            *.so|*.so.*) ;;
+            *)
+                # 形如 “/path/bin: ... version `GLIBC_2.34' not found”
+                printf '%s\n' "$line" >> "$ver"
+                continue
+                ;;
+        esac
+        if [[ "$tok" =~ $BLACKLIST_RE ]]; then
+            printf '%s\n' "$tok" >> "$skip"
         else
-            printf '%s\n' "$soname" >> "$keep"
+            printf '%s\n' "$tok" >> "$keep"
         fi
     done < <(sort -u "$raw")
 }
 
 ## candidate_packages：按 Debian 包名规律，由 soname 推算可能的软件包名
 ## 参数：$1 soname（如 libxcb-cursor.so.0）
-## 返回：逐行输出候选包名（按可能性排序，如 libxcb-cursor0 / libxcb-cursor-0 / libxcb-cursor）
+## 返回：逐行输出候选包名（按可能性排序）
 candidate_packages() {
     local soname="$1" base major
     base="${soname%%.so.*}"
     major="${soname##*.so.}"
-    printf '%s\n' "${base}${major}" "${base}-${major}" "$base"
+    printf '%s\n' "${base}${major}" "${base}-${major}" "${base}${major}.${major}" "$base"
+    # 不符合通用规律的库补上显式映射
+    case "$soname" in
+        libxslt.so.1) printf '%s\n' libxslt1.1 ;;
+        libchm.so.0) printf '%s\n' libchm1 ;;
+        libstemmer.so.0) printf '%s\n' libstemmer0d ;;
+        libgssapi_krb5.so.2) printf '%s\n' libkrb5-3 ;;
+        libjbig.so.2.1) printf '%s\n' libjbig0 ;;
+        libsharpyuv.so.0) printf '%s\n' libwebp7 ;;
+    esac
 }
 
 ## fetch_package：下载并解包指定 apt 包（只解到临时目录，不安装）
@@ -240,6 +261,7 @@ main() {
     prepare_apt
 
     list_elfs > "$WORK_DIR/elfs"
+    : > "$WORK_DIR/version_all"
     log "开始检查 $(wc -l < "$WORK_DIR/elfs" | tr -d ' ') 个文件的运行库依赖"
 
     # 第一轮扫 calibre 全部文件；之后每轮只扫上一轮新内置的库，避免重复全量扫描
@@ -249,8 +271,15 @@ main() {
         round=$((round + 1))
         log "第 $round 轮：扫描 $(wc -l < "$WORK_DIR/pending" | tr -d ' ') 个文件"
         scan_raw_missing "$WORK_DIR/pending" > "$WORK_DIR/raw"
-        split_missing "$WORK_DIR/raw" "$WORK_DIR/missing" "$WORK_DIR/blacklisted.new"
+        : > "$WORK_DIR/version_problems"
+        split_missing "$WORK_DIR/raw" "$WORK_DIR/missing" "$WORK_DIR/blacklisted.new" "$WORK_DIR/version_problems"
         cat "$WORK_DIR/blacklisted.new" >> "$WORK_DIR/blacklisted"
+        cat "$WORK_DIR/version_problems" >> "$WORK_DIR/version_all"
+        if [ -s "$WORK_DIR/version_problems" ]; then
+            warn "检测到符号版本不兼容（目标机 glibc/libstdc++ 低于该包要求）："
+            sort -u "$WORK_DIR/version_problems" | head -20 >&2
+            die "该 calibre 版本无法在 glibc 2.31 基线上运行，请换用更低版本的自包含包"
+        fi
 
         count="$(wc -l < "$WORK_DIR/missing" | tr -d ' ')"
         if [ "$count" -eq 0 ]; then
@@ -275,10 +304,26 @@ main() {
     log "最终复核全部依赖"
     { cat "$WORK_DIR/elfs"; find "$OUT" -maxdepth 1 -type f; } | sort -u > "$WORK_DIR/final_list"
     scan_raw_missing "$WORK_DIR/final_list" > "$WORK_DIR/raw_final"
-    split_missing "$WORK_DIR/raw_final" "$WORK_DIR/missing_final" "$WORK_DIR/blacklisted.new"
+    split_missing "$WORK_DIR/raw_final" "$WORK_DIR/missing_final" "$WORK_DIR/blacklisted.new" "$WORK_DIR/version_final"
     cat "$WORK_DIR/blacklisted.new" >> "$WORK_DIR/blacklisted"
+    cat "$WORK_DIR/version_final" >> "$WORK_DIR/version_all"
     if [ -s "$WORK_DIR/missing_final" ]; then
+        warn "以下文件存在无法解析的依赖，逐个给出 ldd 证据："
+        local f out
+        while IFS= read -r f; do
+            out="$(LD_LIBRARY_PATH="$OUT:$ROOT/lib" ldd "$f" 2>&1 | awk '/not found/{print}' | head -5 || true)"
+            if [ -n "$out" ]; then
+                printf '%s\n%s\n' "$f" "$out" >&2
+            fi
+        done < "$WORK_DIR/final_list"
         die "仍有无法内置的依赖：$(tr '\n' ' ' < "$WORK_DIR/missing_final")"
+    fi
+
+    # 符号版本不兼容属于硬错误（glibc / libstdc++ 比目标机新），必须显式报出
+    if [ -s "$WORK_DIR/version_all" ]; then
+        warn "检测到符号版本不兼容（目标机 glibc/libstdc++ 过低）："
+        sort -u "$WORK_DIR/version_all" | head -20 >&2
+        die "该 calibre 版本无法在 glibc 2.31 基线上运行，请换用更低版本的自包含包"
     fi
 
     check_glibc_baseline "2.31"
