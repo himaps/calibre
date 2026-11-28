@@ -52,6 +52,8 @@ jobs:
             > /etc/apt/apt.conf.d/99bullseye-archive.conf
           cat > /etc/apt/sources.list <<'EOF'
           deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian bullseye-updates main
+          deb http://archive.debian.org/debian-security bullseye-security main
           EOF
           apt-get update -qq
 
