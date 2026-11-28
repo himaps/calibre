@@ -190,6 +190,46 @@ jobs:
           (cd /tmp/staging && find . -maxdepth 3 -type d | sort) > dirs.txt
           (cd /tmp/staging && find . -type f | wc -l) > filecount.txt
 
+      - name: 诊断：真实安装到 /opt/calibre 并冒烟（为私有化打包取事实）
+        if: success()
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export QT_SELECT=qt5
+          python3 setup.py install --prefix=/opt/calibre > install-real.log 2>&1
+          echo "::group::/opt/calibre 顶层"
+          ls -la /opt/calibre
+          echo "::endgroup::"
+          echo "::group::/opt/calibre/bin"
+          ls -la /opt/calibre/bin
+          echo "::endgroup::"
+          echo "::group::/opt/calibre/lib"
+          ls -la /opt/calibre/lib
+          echo "::endgroup::"
+          echo "::group::bin/calibre 脚本前 50 行"
+          head -50 /opt/calibre/bin/calibre
+          echo "::endgroup::"
+          echo "::group::冒烟 calibre --version（系统 python/Qt）"
+          QT_QPA_PLATFORM=offscreen /opt/calibre/bin/calibre --version 2>&1 || echo "::warning::冒烟失败（见上）"
+          echo "::endgroup::"
+          echo "::group::冒烟 ebook-convert --version"
+          /opt/calibre/bin/ebook-convert --version 2>&1 | head -3 || echo "::warning::ebook-convert 冒烟失败"
+          echo "::endgroup::"
+          echo "::group::python sys.path 与 PyQt5/Qt 插件位置"
+          python3 -c "import sys; print('\n'.join(sys.path))"
+          python3 - <<'PY'
+          import PyQt5, os
+          print("PyQt5 dir:", os.path.dirname(PyQt5.__file__))
+          PY
+          echo "qt5 plugins dir:"; ls -d /usr/lib/*/qt5/plugins 2>/dev/null || true
+          echo "libqxcb:"; find /usr/lib -name 'libqxcb.so' 2>/dev/null | head
+          echo "::endgroup::"
+          echo "::group::任意一个 calibre C 扩展的 ldd"
+          so="$(find /opt/calibre/lib/calibre -name '*.so' -print -quit)"
+          echo "sample so: $so"
+          [ -n "$so" ] && ldd "$so" | head -20
+          echo "::endgroup::"
+
       - name: 上传日志与 staging 清单
         if: always()
         uses: actions/upload-artifact@v4
@@ -198,6 +238,7 @@ jobs:
           path: |
             src/build.log
             src/install.log
+            src/install-real.log
             src/dirs.txt
             src/filecount.txt
           if-no-files-found: ignore
