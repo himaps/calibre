@@ -55,28 +55,44 @@ jobs:
           EOF
           apt-get update -qq
 
-      # 核心构建依赖：缺一个就失败（calibre setup.py 会据此报错，便于定位）。
-      - name: 安装核心构建依赖
+      # 核心构建依赖：先整体装；失败则逐包诊断，精确定位冲突包（apt -qq 会吞掉原因）。
+      - name: 安装核心构建依赖（失败时逐包诊断）
         timeout-minutes: 30
         run: |
-          set -euo pipefail
-          apt-get install -y -qq --no-install-recommends \
-            build-essential pkg-config file wget ca-certificates xz-utils \
-            qt5-qmake qtchooser qtbase5-dev qtbase5-private-dev libqt5svg5-dev \
-            qtwebengine5-dev libegl1-mesa-dev libmtdev-dev libudev-dev \
-            libicu-dev libsqlite3-dev libhunspell-dev libhyphen-dev libchm-dev \
-            libusb-1.0-0-dev libstemmer-dev libmtp-dev libpodofo-dev libboost-dev \
-            libjpeg-progs libjxr-tools optipng poppler-utils fonts-liberation \
-            python3 python3-dev python3-setuptools python3-pkg-resources \
-            python3-sipbuild python3-pyqtbuild pyqt5-dev pyqt5-dev-tools \
-            python3-pyqt5 python3-pyqt5.qtsvg python3-pyqt5.qtwebengine \
-            python3-apsw python3-bs4 python3-chardet python3-chm python3-css-parser \
-            python3-cssselect python3-cssutils python3-dateutil python3-feedparser \
-            python3-html2text python3-html5-parser python3-html5lib python3-lxml \
-            python3-markdown python3-mechanize python3-msgpack python3-netifaces \
-            python3-pil python3-pygments python3-pyparsing python3-regex \
-            python3-routes python3-zeroconf python3-jeepney python3-psutil \
+          set -uo pipefail
+          CORE_DEPS=(
+            build-essential pkg-config file wget ca-certificates xz-utils
+            qt5-qmake qtchooser qtbase5-dev qtbase5-private-dev libqt5svg5-dev
+            qtwebengine5-dev libegl1-mesa-dev libmtdev-dev libudev-dev
+            libicu-dev libsqlite3-dev libhunspell-dev libhyphen-dev libchm-dev
+            libusb-1.0-0-dev libstemmer-dev libmtp-dev libpodofo-dev libboost-dev
+            libjpeg-progs libjxr-tools optipng poppler-utils fonts-liberation
+            python3 python3-dev python3-setuptools python3-pkg-resources
+            python3-sipbuild python3-pyqtbuild pyqt5-dev pyqt5-dev-tools
+            python3-pyqt5 python3-pyqt5.qtsvg python3-pyqt5.qtwebengine
+            python3-apsw python3-bs4 python3-chardet python3-chm python3-css-parser
+            python3-cssselect python3-cssutils python3-dateutil python3-feedparser
+            python3-html2text python3-html5-parser python3-html5lib python3-lxml
+            python3-markdown python3-mechanize python3-msgpack python3-netifaces
+            python3-pil python3-pygments python3-pyparsing python3-regex
+            python3-routes python3-zeroconf python3-jeepney python3-psutil
             python3-dbus python3-openssl
+          )
+          if apt-get install -y --no-install-recommends "${CORE_DEPS[@]}"; then
+            echo "::notice::bulk install OK"
+            exit 0
+          fi
+          echo "::error::bulk install failed -> 逐包诊断"
+          fail=0
+          for p in "${CORE_DEPS[@]}"; do
+            if apt-get install -y --no-install-recommends "$p" >/dev/null 2>&1; then
+              echo "OK   $p"
+            else
+              echo "FAIL $p"
+              fail=1
+            fi
+          done
+          exit "$fail"
 
       # 可选依赖：bullseye 可能没有，跳过不影响主流程（calibre 会降级对应功能）。
       - name: 安装可选依赖（容忍缺失）
