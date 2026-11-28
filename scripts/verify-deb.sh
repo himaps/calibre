@@ -121,15 +121,18 @@ assert_no_upgrade() {
 }
 
 ## assert_runs：断言安装后的程序可正常执行并输出版本号
+## 说明：calibre --version 输出的版本串会省略末尾的 .0（如包版本 5.44.0 输出
+##       "calibre (calibre 5.44)"），因此同时接受 X.Y.Z 与 X.Y 两种写法。
 ## 参数：无
 ## 返回：无，失败时退出
 assert_runs() {
-    local expected out
+    local expected want out
     expected="$(dpkg-deb -f "$DEB" Version)"
+    want="${expected%.0}"
     # 容器无显示，用 offscreen 平台；calibre --version 不初始化 GUI 但保险起见
     out="$(QT_QPA_PLATFORM=offscreen /opt/calibre/bin/calibre --version 2>&1 || true)"
     case "$out" in
-        *"$expected"*) ;;
+        *"$expected"*|*"$want"*) ;;
         *)
             printf '%s\n' "$out" >&2
             die "calibre --version 未输出预期版本 $expected"
