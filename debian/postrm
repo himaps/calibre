@@ -1,0 +1,45 @@
+#!/bin/sh
+# =============================================================================
+# calibre .deb 卸载后脚本
+#
+# 清理 calibre_postinstall 生成的桌面文件并刷新缓存；
+# purge 时顺带删除 /opt/calibre 残留目录。整个过程不涉及 apt/dpkg 之外的系统改动。
+#
+# 参数：$1 = dpkg 动作（remove / purge 等）
+# =============================================================================
+set -e
+
+## refresh_caches：刷新桌面数据库、MIME 数据库与图标缓存，命令缺失时静默跳过
+## 参数：无
+## 返回：无
+refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v update-mime-database >/dev/null 2>&1; then
+        update-mime-database /usr/share/mime || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+}
+
+case "$1" in
+    remove|purge)
+        # 清理由 calibre_postinstall 生成、dpkg 未记录的桌面入口文件
+        for f in /usr/share/applications/calibre*.desktop \
+                 /usr/share/applications/ebook-*.desktop \
+                 /usr/share/applications/lrfviewer*.desktop; do
+            if [ -e "$f" ]; then
+                rm -f "$f"
+            fi
+        done
+        # 彻底清除时删除残留目录（用户书库在 ~/Calibre Library，不受影响）
+        if [ "$1" = "purge" ] && [ -d /opt/calibre ]; then
+            rm -rf /opt/calibre
+        fi
+        refresh_caches
+        ;;
+esac
+
+exit 0

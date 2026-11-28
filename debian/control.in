@@ -1,0 +1,22 @@
+Package: calibre
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @INSTALLED_SIZE@
+Maintainer: @MAINTAINER@
+Depends: libc6 (>= 2.31)
+Recommends: xdg-utils
+Suggests: fonts-noto-cjk
+Homepage: https://calibre-ebook.com
+Description: e-book management and conversion application (offline portable build)
+ Calibre is an e-book library manager that can view, convert, edit and
+ catalog e-books in a wide range of formats.
+ .
+ This package repackages the official self-contained calibre
+ @VERSION@ @ARCH@ tarball for fully offline deployment on
+ Kylin V10 SP1 aarch64 (glibc 2.31 / Ubuntu 20.04 lineage).
+ .
+ All extra runtime libraries are bundled inside /opt/calibre/lib, so
+ installing this package neither accesses the network nor installs or
+ upgrades any system package.

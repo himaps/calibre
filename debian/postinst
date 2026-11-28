@@ -1,0 +1,85 @@
+#!/bin/sh
+# =============================================================================
+# calibre .deb 安装后置脚本
+#
+# 安全原则（离线国产化环境红线）：
+#   1. 绝不调用 apt / dpkg，不做任何联网或包管理操作；
+#   2. 绝不安装、升级、替换任何系统包，只生成桌面集成文件；
+#   3. 所有失败都以警告形式输出，不阻塞 dpkg 安装。
+#
+# 参数：$1 = dpkg 动作（configure / abort-upgrade / abort-remove 等）
+# =============================================================================
+set -e
+
+MARKER="managed-by: calibre-deb-packaging"
+CALIBRE_HOME="/opt/calibre"
+WRAPPER_TEMPLATE="/usr/share/calibre-deb/wrapper.sh.in"
+# 需要强制使用 xcb 平台插件（通过 XWayland 运行）的图形程序
+GUI_PROGRAMS="calibre ebook-viewer ebook-edit lrfviewer"
+
+## install_wrapper：按模板为指定程序在 /usr/bin 生成启动包装脚本
+## 参数：$1 程序名（同时是 /opt/calibre 下的可执行文件名）
+## 返回：无
+install_wrapper() {
+    name="$1"
+    if [ ! -f "$WRAPPER_TEMPLATE" ]; then
+        echo "calibre: 警告：缺少包装脚本模板 $WRAPPER_TEMPLATE，跳过 /usr/bin/$name" >&2
+        return 0
+    fi
+    sed "s|@NAME@|$name|g" "$WRAPPER_TEMPLATE" > "/usr/bin/$name"
+    chmod 0755 "/usr/bin/$name"
+}
+
+## refresh_caches：刷新桌面数据库、MIME 数据库与图标缓存，命令缺失时静默跳过
+## 参数：无
+## 返回：无
+refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v update-mime-database >/dev/null 2>&1; then
+        update-mime-database /usr/share/mime || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+}
+
+## check_platform_plugin：检查 Qt xcb 平台插件的运行库是否齐全
+## 参数：无
+## 返回：无（仅告警，供内网排障时直接看到缺哪个库）
+check_platform_plugin() {
+    plugin="$(find "$CALIBRE_HOME/lib" -name 'libqxcb.so' -print -quit 2>/dev/null || true)"
+    if [ -z "$plugin" ]; then
+        echo "calibre: 警告：未找到 Qt xcb 平台插件 libqxcb.so，图形界面可能无法启动" >&2
+        return 0
+    fi
+    if ! command -v ldd >/dev/null 2>&1; then
+        return 0
+    fi
+    missing="$(LD_LIBRARY_PATH="$CALIBRE_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        ldd "$plugin" 2>/dev/null | awk '/not found/{print $1}' | sort -u || true)"
+    if [ -n "$missing" ]; then
+        echo "calibre: 警告：以下是 xcb 插件缺失的运行库（私有库应随包内置，系统库需由桌面环境提供）：" >&2
+        echo "$missing" >&2
+    fi
+}
+
+if [ "$1" = "configure" ]; then
+    # 调用官方后置脚本：注册 MIME 类型、桌面文件与图标（失败不影响安装）
+    if [ -x "$CALIBRE_HOME/calibre_postinstall" ]; then
+        "$CALIBRE_HOME/calibre_postinstall" || true
+    fi
+
+    # 官方脚本会把 /usr/bin/calibre 等覆盖成软链接，这里恢复为包装脚本（强制 xcb）
+    for name in $GUI_PROGRAMS; do
+        if [ -x "$CALIBRE_HOME/$name" ]; then
+            install_wrapper "$name"
+        fi
+    done
+
+    refresh_caches
+    check_platform_plugin
+fi
+
+exit 0

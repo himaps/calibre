@@ -1,0 +1,52 @@
+#!/bin/sh
+# =============================================================================
+# calibre .deb 卸载前脚本
+#
+# 只清理本包安装过程中生成、且不由 dpkg 记录的文件：
+#   - 带 managed-by 标记的 /usr/bin 包装脚本；
+#   - calibre_postinstall 创建的、指向 /opt/calibre 的软链接。
+# 升级（upgrade）时不做任何清理。
+#
+# 参数：$1 = dpkg 动作（remove / deconfigure / upgrade 等）
+# =============================================================================
+set -e
+
+MARKER="managed-by: calibre-deb-packaging"
+CALIBRE_HOME="/opt/calibre"
+GUI_PROGRAMS="calibre ebook-viewer ebook-edit lrfviewer"
+
+## remove_wrappers：删除带标记的 /usr/bin 包装脚本（不误删用户自建的同名文件）
+## 参数：无
+## 返回：无
+remove_wrappers() {
+    for name in $GUI_PROGRAMS; do
+        f="/usr/bin/$name"
+        if [ -f "$f" ] && grep -q "$MARKER" "$f" 2>/dev/null; then
+            rm -f "$f"
+        fi
+    done
+}
+
+## remove_symlinks：删除 calibre_postinstall 创建的、指向 /opt/calibre 的软链接
+## 参数：无
+## 返回：无
+remove_symlinks() {
+    for f in /usr/bin/*; do
+        if [ -L "$f" ]; then
+            case "$(readlink -f "$f" 2>/dev/null || echo '')" in
+                "$CALIBRE_HOME"/*)
+                    rm -f "$f"
+                    ;;
+            esac
+        fi
+    done
+}
+
+case "$1" in
+    remove|deconfigure)
+        remove_wrappers
+        remove_symlinks
+        ;;
+esac
+
+exit 0

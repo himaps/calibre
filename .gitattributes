@@ -1,0 +1,5 @@
+# Shell/CI 脚本统一使用 LF，避免 Windows 检出后 CRLF 导致 Linux 执行失败
+*.sh      text eol=lf
+*.in      text eol=lf
+debian/*  text eol=lf
+*.yml     text eol=lf

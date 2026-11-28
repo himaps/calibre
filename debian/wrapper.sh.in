@@ -1,0 +1,15 @@
+#!/bin/sh
+# managed-by: calibre-deb-packaging
+# 该文件由 calibre deb 包生成，升级会被覆盖，请勿手工修改。
+# 作用：以正确环境启动 /opt/calibre/@NAME@，并透传全部参数（$@ 原样转发）。
+#
+# 麒麟 V10 SP1 默认 Wayland 会话下 Qt 无法加载 xcb 平台插件，
+# 未显式指定 QT_QPA_PLATFORM 时回退到 xcb（借助 XWayland 运行）。
+if [ -z "${QT_QPA_PLATFORM:-}" ]; then
+    export QT_QPA_PLATFORM=xcb
+fi
+
+# 让 Qt 插件优先加载随包内置的私有运行库（libxcb-cursor 等）
+export LD_LIBRARY_PATH="/opt/calibre/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+exec /opt/calibre/@NAME@ "$@"

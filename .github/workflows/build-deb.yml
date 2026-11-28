@@ -1,0 +1,118 @@
+name: build-calibre-deb-offline
+
+# 在“与目标同源”的环境中把官方 calibre tar.xz 重新封装为可离线安装的 deb：
+#   - 容器用 ubuntu:20.04（glibc 2.31 / 与麒麟 V10 SP1 同为 focal 血脉）
+#   - 缺失运行库由 scripts/collect-private-libs.sh 从 focal 源下载后内置到
+#     /opt/calibre/lib，安装时不需要 apt，也不会升级任何系统包
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "calibre 版本号（麒麟 V10 SP1 只能用 7.12.x；7.13+ 需要 glibc 2.34）"
+        required: true
+        default: "7.12.0"
+      arch:
+        description: "目标架构"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - amd64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # arm64 原生 runner，避免 QEMU 模拟 apt/ldd 极慢。
+    # 若仓库无 arm 机型，可改为 ubuntu-latest + docker/setup-qemu-action，
+    # 再用 `docker run --platform linux/arm64 ubuntu:20.04` 执行同样的命令。
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:20.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 校验版本可移植性
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if [ "$(printf '%s\n7.13.0\n' "$VERSION" | sort -V | head -1)" != "$VERSION" ]; then
+            echo "::error::calibre $VERSION 需要 glibc >= 2.34，麒麟 V10 SP1 为 glibc 2.31，无法运行"
+            exit 1
+          fi
+          echo "目标版本 $VERSION 可通过（glibc 2.31 基线）"
+
+      - name: 准备构建环境
+        run: |
+          set -euo pipefail
+          printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' \
+            > /etc/apt/apt.conf.d/99kylin-offline.conf
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            wget ca-certificates xz-utils file binutils dpkg-dev
+
+      - name: 下载官方 txz（带重试，离线机可直接拷贝本文件复用）
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          FILE="calibre-${VERSION}-${ARCH}.txz"
+          URL="https://download.calibre-ebook.com/${VERSION}/${FILE}"
+          echo "下载 $URL"
+          for i in 1 2 3 4 5; do
+            if wget --no-check-certificate --tries=3 --retry-connrefused \
+                 --waitretry=10 --timeout=60 -O "$FILE" "$URL"; then
+              break
+            fi
+            echo "第 $i 次下载失败，10 秒后重试"
+            sleep 10
+            if [ "$i" = "5" ]; then
+              echo "::error::连续 5 次下载失败：$URL"
+              exit 1
+            fi
+          done
+          ls -lh "$FILE"
+
+      - name: 解压并校验应用本体
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/calibre
+          tar -xf "calibre-${VERSION}-${ARCH}.txz" -C build/calibre
+          test -x build/calibre/calibre
+          test -d build/calibre/lib
+          echo "解压完成，应用本体存在：$(ls -l build/calibre/calibre | awk '{print $5}') 字节"
+
+      - name: 采集私有运行库（xcb 系等）
+        run: bash scripts/collect-private-libs.sh --root build/calibre --out build/private-libs
+
+      - name: 构建 deb
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          bash build-deb.sh \
+            --txz "calibre-${VERSION}-${ARCH}.txz" \
+            --libs-dir build/private-libs \
+            --out dist
+
+      - name: 产物自检（内容 / 依赖 / 私有库闭包 / 零升级 / 可运行）
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.arch }}
+        run: bash "scripts/verify-deb.sh" "dist/calibre_${VERSION}_${ARCH}.deb"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibre-deb-${{ inputs.version }}-${{ inputs.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
