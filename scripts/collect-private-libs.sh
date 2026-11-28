@@ -6,7 +6,8 @@
 #       （麒麟 V10 SP1 血脉）上仍缺少 libxcb-cursor0、libxcb-xinerama0 等系统库。
 #       目标机完全离线、且不允许安装/升级系统包，因此这些库必须随 deb 内置。
 #
-# 做法：在“与目标同源的构建机”上用 ldd 反查缺失 soname，按 apt 包名下载后解包，
+# 做法：在“与目标同源的构建机”上用 ldd 反查缺失 soname，按 Debian 包名规律
+#       （libxcb-cursor.so.0 → libxcb-cursor0 / libxkbcommon-x11-0 等）下载解包，
 #       只拷贝 .so 文件到输出目录（只会变成 /opt/calibre/lib 下的私有库文件，
 #       不会安装到系统，也不会改动任何已装包）。
 #
@@ -94,11 +95,7 @@ Acquire::Retries "3";
 EOF
     log "更新 apt 索引并安装采集工具（仅构建机，目标机不需要）"
     apt-get update -qq >/dev/null
-    apt-get install -y -qq --no-install-recommends apt-file file binutils dpkg-dev >/dev/null
-    # apt-file 需要下载 Contents 索引（体积较大），失败仅告警，由后续查找结果决定成败
-    if ! apt-file update >/dev/null 2>&1; then
-        warn "apt-file update 失败，soname→包名 查找可能不完整"
-    fi
+    apt-get install -y -qq --no-install-recommends file binutils dpkg-dev >/dev/null
     log "工具就绪"
 }
 
@@ -174,49 +171,64 @@ query_blacklisted() {
     done
 }
 
+## candidate_packages：按 Debian 包名规律，由 soname 推算可能的软件包名
+## 参数：$1 soname（如 libxcb-cursor.so.0）
+## 返回：逐行输出候选包名（按可能性排序，如 libxcb-cursor0 / libxcb-cursor-0 / libxcb-cursor）
+candidate_packages() {
+    local soname="$1" base major
+    base="${soname%%.so.*}"
+    major="${soname##*.so.}"
+    printf '%s\n' "${base}${major}" "${base}-${major}" "$base"
+}
+
+## fetch_package：下载并解包指定 apt 包（只解到临时目录，不安装）
+## 参数：$1 包名
+## 返回：0=成功，1=失败
+fetch_package() {
+    local pkg="$1" debfile
+    mkdir -p "$WORK_DIR/pkg" "$WORK_DIR/extract/$pkg"
+    # 重复轮次可能命中同一个包，先清掉旧 deb 再下载
+    rm -f "$WORK_DIR/pkg/${pkg}_"*.deb
+    if ! ( cd "$WORK_DIR/pkg" && timeout 180 apt-get download "$pkg" >/dev/null 2>&1 ); then
+        return 1
+    fi
+    debfile="$(find "$WORK_DIR/pkg" -maxdepth 1 -name "${pkg}_*.deb" -print -quit)"
+    if [ -z "$debfile" ]; then
+        return 1
+    fi
+    dpkg-deb -x "$debfile" "$WORK_DIR/extract/$pkg"
+    return 0
+}
+
 ## copy_soname：下载提供指定 soname 的 apt 包，解包后把库文件（含软链接链）拷到输出目录
 ## 参数：$1 缺失的 soname（如 libxcb-cursor.so.0）
 ## 返回：0=成功复制，1=未找到
 copy_soname() {
     local soname="$1"
-    local pkg debfile exdir found real
-    local -a hits=()
+    local pkg found real
+    local -a candidates=()
 
-    mapfile -t hits < <(apt-file search "$soname" 2>/dev/null |
-        awk -F': ' -v s="$soname" '$2 ~ ("/" s "$") {print $1}')
-    if [ "${#hits[@]}" -eq 0 ]; then
-        warn "未找到提供 $soname 的软件包"
-        return 1
-    fi
-    pkg="${hits[0]}"
+    mapfile -t candidates < <(candidate_packages "$soname")
+    for pkg in "${candidates[@]}"; do
+        if ! fetch_package "$pkg"; then
+            continue
+        fi
+        found="$(find "$WORK_DIR/extract/$pkg" -name "$soname" -print -quit)"
+        if [ -z "$found" ]; then
+            warn "包 $pkg 中不含 $soname，尝试下一个候选"
+            continue
+        fi
+        cp -a "$found" "$OUT/"
+        real="$(readlink -f "$found")"
+        if [ "$real" != "$found" ] && [ -f "$real" ]; then
+            cp -a "$real" "$OUT/"
+        fi
+        log "已内置 $soname （来源包：$pkg）"
+        return 0
+    done
 
-    mkdir -p "$WORK_DIR/pkg" "$WORK_DIR/extract/$pkg"
-    # 重复轮次可能命中同一个包，先清掉旧 deb 再下载
-    rm -f "$WORK_DIR/pkg/${pkg}_"*.deb
-    if ! ( cd "$WORK_DIR/pkg" && apt-get download "$pkg" >/dev/null 2>&1 ); then
-        warn "下载 $pkg 失败"
-        return 1
-    fi
-    debfile="$(find "$WORK_DIR/pkg" -maxdepth 1 -name "${pkg}_*.deb" -print -quit)"
-    if [ -z "$debfile" ]; then
-        warn "未获得 $pkg 的 deb 文件"
-        return 1
-    fi
-    exdir="$WORK_DIR/extract/$pkg"
-    dpkg-deb -x "$debfile" "$exdir"
-
-    found="$(find "$exdir" -name "$soname" -print -quit)"
-    if [ -z "$found" ]; then
-        warn "$pkg 中未找到 $soname"
-        return 1
-    fi
-    cp -a "$found" "$OUT/"
-    real="$(readlink -f "$found")"
-    if [ "$real" != "$found" ] && [ -f "$real" ]; then
-        cp -a "$real" "$OUT/"
-    fi
-    log "已内置 $soname （来源包：$pkg）"
-    return 0
+    warn "未能为 $soname 找到可下载的 apt 包（候选：${candidates[*]}）"
+    return 1
 }
 
 ## check_glibc_baseline：校验内置库要求的最高 GLIBC 符号版本不超过目标基线
