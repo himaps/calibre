@@ -110,7 +110,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "::group::glibc"
-          ldd --version | head -1
+          # 注意：不能用 head -1，pipefail 下 head 提前关管道会让 ldd 收到 SIGPIPE(141)。
+          ldd --version | awk 'NR==1'
           echo "::endgroup::"
           echo "::group::python + qt + pyqt"
           python3 --version
