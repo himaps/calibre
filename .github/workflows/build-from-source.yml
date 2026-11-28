@@ -1,0 +1,184 @@
+name: build-calibre-from-source
+
+# 从源码在 glibc 2.31 基线上构建 calibre 5.44（Qt5 末代版本）。
+# 为什么选 Debian bullseye 作为构建基线：
+#   - 麒麟 V10 SP1 = glibc 2.31 / Ubuntu 20.04 血脉，但其公开源只有 Qt 5.12 / PyQt 5.14，
+#     不足以编译 calibre 5.x（需要 Qt/PyQt >= 5.15）；
+#   - Debian 11 bullseye 同为 glibc 2.31，且主仓库自带 Qt 5.15.2 / PyQt 5.15.2 /
+#     sipbuild 5.5 / pyqtbuild 1.7 / qtwebengine 5.15.2，完整满足 5.44 的 Build-Depends；
+#   - 在 2.31 基线上编译出的二进制，最高 GLIBC 要求 <= 2.31，可在麒麟 V10 SP1 上运行。
+# 产物走向（Phase 2 实现）：把 calibre + python3 + PyQt5 + Qt5 运行时闭包一起私有化到
+#   /opt/calibre，打成仅 Depends: libc6 的离线 deb。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "calibre 源码版本（release tarball，含本地化与 MathJax）"
+        required: true
+        default: "5.44.0"
+      arch:
+        description: "目标架构"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - amd64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # arm64 原生 runner，容器内跑 bullseye（glibc 2.31）。
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:bullseye
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    timeout-minutes: 360
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      # bullseye 已 EOL，deb.debian.org 的 pool 会 404；切到 archive.debian.org 并放行过期校验。
+      - name: 配置 bullseye apt 源（archive.debian.org）
+        run: |
+          set -euo pipefail
+          printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' \
+            > /etc/apt/apt.conf.d/99bullseye-archive.conf
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian bullseye main
+          EOF
+          apt-get update -qq
+
+      # 核心构建依赖：缺一个就失败（calibre setup.py 会据此报错，便于定位）。
+      - name: 安装核心构建依赖
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config file wget ca-certificates xz-utils \
+            qt5-qmake qtchooser qtbase5-dev qtbase5-private-dev libqt5svg5-dev \
+            qtwebengine5-dev libegl1-mesa-dev libmtdev-dev libudev-dev \
+            libicu-dev libsqlite3-dev libhunspell-dev libhyphen-dev libchm-dev \
+            libusb-1.0-0-dev libstemmer-dev libmtp-dev libpodofo-dev libboost-dev \
+            libjpeg-progs libjxr-tools optipng poppler-utils fonts-liberation \
+            python3 python3-dev python3-setuptools python3-pkg-resources \
+            python3-sipbuild python3-pyqtbuild pyqt5-dev pyqt5-dev-tools \
+            python3-pyqt5 python3-pyqt5.qtsvg python3-pyqt5.qtwebengine \
+            python3-apsw python3-bs4 python3-chardet python3-chm python3-css-parser \
+            python3-cssselect python3-cssutils python3-dateutil python3-feedparser \
+            python3-html2text python3-html5-parser python3-html5lib python3-lxml \
+            python3-markdown python3-mechanize python3-msgpack python3-netifaces \
+            python3-pil python3-pygments python3-pyparsing python3-regex \
+            python3-routes python3-zeroconf python3-jeepney python3-psutil \
+            python3-dbus python3-openssl
+
+      # 可选依赖：bullseye 可能没有，跳过不影响主流程（calibre 会降级对应功能）。
+      - name: 安装可选依赖（容忍缺失）
+        run: |
+          set +e
+          for p in python3-py7zr python3-speechd python3-ipython python3-dnspython; do
+            apt-get install -y -qq --no-install-recommends "$p" >/dev/null 2>&1 \
+              && echo "installed: $p" || echo "skip (unavailable): $p"
+          done
+          exit 0
+
+      - name: 报告构建基线版本（glibc / Qt / PyQt / sip）
+        run: |
+          set -euo pipefail
+          echo "::group::glibc"
+          ldd --version | head -1
+          echo "::endgroup::"
+          echo "::group::python + qt + pyqt"
+          python3 --version
+          qmake --version
+          python3 - <<'PY'
+          import PyQt5.QtCore as QC
+          print("PyQt5.QtCore QT_VERSION_STR =", QC.QT_VERSION_STR)
+          import PyQt5
+          print("PyQt5 file =", PyQt5.__file__)
+          try:
+              import PyQt5.sip
+              print("PyQt5.sip OK")
+          except Exception as e:
+              print("PyQt5.sip FAIL:", e)
+          try:
+              import sipbuild
+              print("sipbuild", getattr(sipbuild, "__version__", "?"))
+          except Exception as e:
+              print("sipbuild FAIL:", e)
+          PY
+          echo "::endgroup::"
+          echo "::group::key .so GLIBC max (sanity)"
+          for f in /usr/lib/aarch64-linux-gnu/libQt5Core.so.5 /usr/lib/aarch64-linux-gnu/libpython3.9.so.1.0; do
+            [ -e "$f" ] || continue
+            echo "$f -> $(objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+          done
+          echo "::endgroup::"
+
+      - name: 下载并解压 calibre 源码（release tarball）
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          URL="https://download.calibre-ebook.com/${VERSION}/calibre-${VERSION}.tar.xz"
+          echo "下载 $URL"
+          for i in 1 2 3 4 5; do
+            if wget --no-check-certificate --tries=3 --retry-connrefused --waitretry=10 --timeout=60 \
+                 -O "calibre.tar.xz" "$URL"; then break; fi
+            echo "第 $i 次失败，10s 后重试"; sleep 10
+            [ "$i" = "5" ] && { echo "::error::下载失败 $URL"; exit 1; }
+          done
+          ls -lh calibre.tar.xz
+          mkdir -p src
+          tar -xf calibre.tar.xz -C src --strip-components=1
+          ls src | head
+          test -f src/setup.py
+
+      - name: 编译 calibre（python setup.py build）
+        timeout-minutes: 240
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export QT_SELECT=qt5
+          python3 setup.py build 2>&1 | tee build.log
+          # gui 资源编译（发行 tarball 已预生成部分资源，这里补齐）
+          python3 setup.py gui 2>&1 | tee -a build.log || echo "::warning::setup.py gui 非致命失败，继续"
+
+      - name: 安装到 staging（--root 观察目录布局）
+        if: success()
+        working-directory: src
+        run: |
+          set -euo pipefail
+          export QT_SELECT=qt5
+          mkdir -p /tmp/staging
+          python3 setup.py install --root=/tmp/staging/opt/calibre 2>&1 | tee install.log
+          echo "::group::staging 顶层"
+          ls -la /tmp/staging/opt/calibre
+          echo "::endgroup::"
+          echo "::group::staging bin"
+          ls -la /tmp/staging/opt/calibre/bin 2>/dev/null || true
+          echo "::endgroup::"
+          echo "::group::staging 体积"
+          du -sh /tmp/staging/opt/calibre
+          echo "::endgroup::"
+          # 把文件清单存出来，供 Phase 2 设计私有化打包参考
+          (cd /tmp/staging && find . -maxdepth 3 -type d | sort) > dirs.txt
+          (cd /tmp/staging && find . -type f | wc -l) > filecount.txt
+
+      - name: 上传日志与 staging 清单
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibre-build-probe-${{ inputs.version }}-${{ inputs.arch }}
+          path: |
+            src/build.log
+            src/install.log
+            src/dirs.txt
+            src/filecount.txt
+          if-no-files-found: ignore
